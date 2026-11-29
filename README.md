@@ -17,15 +17,16 @@ AI 会自动用 `<SaveImage>` 保存图片到本地表情库。
 | 功能 | 说明 |
 |------|------|
 | **存图** | 对AI说「存为xxx」即可保存QQ图片到本地 |
-| **AI主动发图** | 按策略 + 概率 + 情绪加权，在允许时提示 AI 在回复末尾追加 `<qimage>` |
+| **AI主动发图** | 按策略 + 概率 + 情绪加权，在允许时提示 AI 在回复末尾追加 `<SendEmoji>` |
 | **表情列表** | AI 用 `ListEmojis` 查看可用表情，自己选合适的发 |
 | **防刷屏** | 冷却时间 + 连发限制 + 线程锁 |
 | **策略模式** | 平衡 / 保守 / 活跃，一键切换 |
-| **qimage 格式** | 支持 `type`（Private/Group）和 `targetid`（QQ号/群号）属性 |
+| **两种 QQ 插件都支持** | 装 QChat 走 `QImage`，装 QQ 官方机器人走 `QQSendMedia`，都没装就只返回图片地址，不会加载失败 |
+| **SendEmoji 格式** | `<SendEmoji image="..." />`；`type`（Private/Group）和 `targetid`（QQ号/群号/openid）可省略，省略即发当前会话 |
 | **在线搜图·BQB** | AI 用 `SearchBqbOnline` 搜索内置 ChineseBQB 索引，搜到后下载到本地再发送 |
 | **自动缓存** | BQB 搜索结果图片自动缓存到本地（可开关），下次搜到同一张直接复用，过期自动清理 |
 | **腾讯实时表情** | AI 用 `<SendTencentEmoji keyword="开心" type="Private/Group" targetid="号" />` 一键搜图直发；也可只传关键词 |
-| **会话目标来源** | 可切换：优先 AI 出站参数 / 优先入站 QChat 缓存；双向回退；非 QQ 环境只返回 URL 不报错 |
+| **会话目标来源** | 可切换：优先 AI 出站参数 / 优先入站 QQ 消息缓存；双向回退；非 QQ 环境只返回 URL 不报错 |
 | **腾讯自动入库** | 可选：发送成功后后台下载到本地表情包库，方便下次本地直接用 |
 
 ## 原理
@@ -82,11 +83,19 @@ AI 会自动用 `<SaveImage>` 保存图片到本地表情库。
 | 启用 BQB 在线搜图 | 关 | 开启后 AI 可搜索内置 ChineseBQB 索引 |
 | 图片下载源 | 镜像源 | 镜像源（jsDelivr CDN）/ GitHub源，仅影响 BQB 图片下载 |
 | 启用腾讯在线表情 | **开（推荐）** | 开启后 AI 可用 `SendTencentEmoji` 一键搜图直发 |
-| 会话目标取自 AI 出站参数 | **开（推荐）** | 开=优先 AI 的 type/targetid；关=优先入站 QChat 缓存；两侧都无目标时只搜图返回 URL |
+| 会话目标取自 AI 出站参数 | **开（推荐）** | 开=优先 AI 的 type/targetid；关=优先入站 QQ 消息缓存；两侧都无目标时只搜图返回 URL |
 | 是否自动保存到库 | 关 | 腾讯表情发送成功后是否下载到本地表情包目录 |
 | 搜索结果数量 | 5条 | 每次搜索返回的最大结果条数 |
 | 自动下载搜索结果 | 关 | 开=搜到的图自动存入表情包目录永久保存，关=临时缓存 5h |
 | 搜图日志 | 关 | 在运行窗口显示在线搜图相关日志 |
+
+## v5.1.0 主要更新
+
+- **不再把 QChat 写成硬依赖**：只装 QQ 官方机器人（`Alife.QQOfficial` / `Suran.QQ`）的用户此前会编译报错、插件装不上，现在能正常安装使用；装了 QChat 的用户行为不变
+- **新增 `<SendEmoji>` 发图**：AI 只需说发哪张，插件按已注册的 QQ 插件自动挑通道（QChat → `QImage`，官方机器人 → `QQSendMedia`），`type`/`targetid` 可留空直接发当前会话
+- **入站目标解析支持官方机器人**：新增 `[QQ官方群聊消息(openid,群名)]` / `[QQ官方私聊消息(openid)]`，`targetid` 校验放宽到 openid（字母数字与 `_`/`-`）
+- **图片先本地校验**：发之前先确认本地文件存在（只给文件名会到表情包目录里找，可省略后缀），发不出去会说明原因而不是抛异常
+- **提示词统一 `SendEmoji`**：提示词、函数说明、设置页文案里的 `<qimage>` 全部替换
 
 ## v1.5.1 主要更新
 
@@ -114,18 +123,26 @@ AI 会自动用 `<SaveImage>` 保存图片到本地表情库。
 <ListEmojis />                                         查看可用表情
 <SearchBqbOnline keyword="关键词" />                   搜索在线表情包（返回名称+URL）
 <DownloadToCache url="URL" name="文件名" />            下载搜索结果图片到本地
+<SendEmoji image="表情包路径/文件名.后缀" />            把一张图发到 QQ 会话（推荐）
 <SendTencentEmoji keyword="开心" type="Private" targetid="QQ号" />  腾讯表情一键直发
 ```
 
 ### 发图格式
 
 ```
-<qimage type="Private/Group" targetid="QQ号/群号" image="表情包路径/文件名.后缀" />
+<SendEmoji image="表情包路径/文件名.后缀" />
 ```
 
-AI 根据对话场景选择：
-- 私聊 → `type="Private"`，`targetid` 为对方 QQ 号
-- 群聊 → `type="Group"`，`targetid` 为群号
+`type` / `targetid` 都可省略，省略时发到当前 QQ 会话。需要指定时：
+
+```
+<SendEmoji type="Private" targetid="QQ号" image="..." />
+<SendEmoji type="Group" targetid="群号" image="..." />
+<SendEmoji type="Private" targetid="官方机器人 openid" image="..." />
+```
+
+插件按已装的 QQ 插件自动挑通道：QChat 的 `QImage` 认 QQ 号/群号，QQ 官方机器人的 `QQSendMedia` 认 openid。
+只装了 QChat 时，原有的 `<qimage ... />` 依然可用（那是 QChat 自己的函数），但插件提示词统一用 `<SendEmoji>`。
 
 ### 在线搜图流程
 
@@ -136,7 +153,7 @@ AI 从结果中选一张
     ↓
 DownloadToCache（下载到本地，返回缓存的本地路径）
     ↓
-<qimage>（发送）
+<SendEmoji>（发送）
 ```
 
 索引文件随插件分发：`Storage/Plugins/Alife.Plugin.QQEmoji/chinesebqb_index.json`。  
@@ -149,6 +166,8 @@ DownloadToCache（下载到本地，返回缓存的本地路径）
 直接在 Alife 插件市场中下载；或将 `Alife.Plugin.QQEmoji` 文件夹放入 Alife 的 `Storage/Plugins` 目录，在客户端重载模块即可。
 
 需要 **Alife.Client ≥ 5.0.0**（5.x 主版本）；旧版 4.x 客户端请使用 4.1.0。
+
+发图需要一个 QQ 通道：装 **QChat** 或 **QQ 官方机器人**任一即可（都没装时插件照常加载，只是图片会以网址形式返回给 AI）。
 
 ## 致谢
 

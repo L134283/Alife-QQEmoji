@@ -594,7 +594,7 @@ public partial class QQEmojiUI : ModuleUIBase<QQEmoji, QQEmojiConfig>
         // ---- 卡6: 腾讯实时表情（推荐） ----
         OpenCard(b, ref i, "✨", "腾讯实时表情（推荐）");
         AddSwitch(b, ref i, "启用腾讯在线表情（推荐）", Configuration.EnableTencentSearch, v => Configuration.EnableTencentSearch = v);
-        AddHint(b, ref i, "推荐开启（默认开）。AI 用 <SendTencentEmoji keyword=\"开心\" type=\"Private/Group\" targetid=\"号\" /> 一键搜图直发");
+        AddHint(b, ref i, "推荐开启（默认开）。AI 用 <SendTencentEmoji keyword=\"开心\" type=\"Private/Group\" targetid=\"QQ号/群号/openid\" /> 一键搜图直发；QChat 与 QQ 官方机器人都会自动挑通道");
 
         if (Configuration.EnableTencentSearch)
         {

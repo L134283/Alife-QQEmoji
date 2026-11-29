@@ -265,8 +265,8 @@ public class QQEmoji(
     {
         var senders = new List<string>(2);
         if (HasFunction(QChatImageFunction)) senders.Add("QChat（官方版 / Suran 版）");
-        if (HasFunction(OfficialImageFunction)) senders.Add("QQ 官方机器人（Alife.QQOfficial）");
-        return senders.Count == 0 ? "未检测到 QQ 插件（图片只返回地址）" : string.Join("、", senders);
+        if (HasFunction(OfficialImageFunction)) senders.Add("QQ 官方机器人（Alife.QQOfficial / Suran.QQ）");
+        return senders.Count == 0 ? "未检测到 QQ 发图通道（装 QChat 或 QQ 官方机器人才会直发）" : string.Join("、", senders);
     }
 
     /// <summary>
@@ -357,8 +357,7 @@ public class QQEmoji(
         ChatBot.ChatSend -= OnChatSend;
         ChatBot.ChatSend += OnChatSend;
         LogGeneral($"已挂接出站消息过滤，识别标记：{QChatMessageTag}、{OfficialMessageTag}");
-        if (Configuration is { EnableTencentSearch: true })
-            LogGeneral($"发图通道：{DescribeQqSenders()}");
+        LogGeneral($"发图通道：{DescribeQqSenders()}");
         return Task.CompletedTask;
     }
 
@@ -580,6 +579,13 @@ public class QQEmoji(
     /// </summary>
     async Task<(bool ok, string reason)> TrySendImageDirectAsync(string chatType, string targetId, string image)
     {
+        // 先自己挡掉明显发不出去的输入：底层 QImage 遇到不存在的文件会直接抛异常
+        var sendable = ResolveSendableImage(image, Configuration?.EmojiPath);
+        if (sendable == null)
+            return (false, "图片文件不存在（本地没有这个文件，也不是 http 网址）");
+        image = sendable;
+
+        bool isUrl = IsHttpUrl(image);
         bool hasQChat = HasFunction(QChatImageFunction);
         bool hasOfficial = HasFunction(OfficialImageFunction);
         bool isNumericTarget = long.TryParse(targetId, out long numericTarget) && numericTarget > 0;
@@ -595,8 +601,6 @@ public class QQEmoji(
         if (hasOfficial)
         {
             // 官方机器人分本地文件与网址两条上传通道，给错字段会报「localPath 与 url 至少给一个」
-            bool isUrl = Uri.TryCreate(image, UriKind.Absolute, out var imageUri)
-                && (imageUri.Scheme == Uri.UriSchemeHttp || imageUri.Scheme == Uri.UriSchemeHttps);
             await functionService.HandlerTable.Handle(OfficialImageFunction, OneShot(
                 ("targetId", targetId), ("mediaType", "image"),
                 ("localPath", isUrl ? "" : image), ("url", isUrl ? image : ""),
@@ -606,10 +610,40 @@ public class QQEmoji(
         }
 
         if (hasQChat)
-            return (false, $"会话目标非法 targetid={targetId}");
+            return (false, $"当前只装了 QChat，它只认 QQ 号/群号（targetid={targetId} 不是纯数字）。省略 targetid 就会发到当前会话");
 
         return (false, DescribeQqSenders());
     }
+
+    /// <summary>
+    /// 整理 AI 给的图片输入：http(s) 网址原样返回；本地文件返回存在的路径；
+    /// 只给文件名时会到表情包目录里找（也接受省略后缀）；都找不到返回 null。
+    /// </summary>
+    static string? ResolveSendableImage(string image, string? emojiDir)
+    {
+        image = image.Trim();
+        if (image.Length == 0) return null;
+        if (IsHttpUrl(image)) return image;
+
+        if (File.Exists(image)) return image;
+        if (Path.IsPathRooted(image) || string.IsNullOrWhiteSpace(emojiDir)) return null;
+
+        var candidate = Path.Combine(emojiDir, image);
+        if (File.Exists(candidate)) return candidate;
+
+        if (!Path.HasExtension(image))
+        {
+            foreach (var ext in _imageExts)
+            {
+                if (File.Exists(candidate + ext)) return candidate + ext;
+            }
+        }
+        return null;
+    }
+
+    static bool IsHttpUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
     /// <summary>构造一次性调用上下文，参数名与目标 XmlFunction 的形参一致。</summary>
     static XmlContext OneShot(params (string Name, string Value)[] parameters)
@@ -1131,13 +1165,21 @@ public class QQEmoji(
         image = image.Trim();
         if (!ResolveChatTarget(type, targetid, out var chatType, out var targetId))
         {
-            Poke($"当前没有可用的 QQ 会话目标，表情未发出：{image}");
+            Poke($"当前没有可用的 QQ 会话目标（不在 QQ 会话里时需要带 type/targetid），表情未发出：{image}");
             return;
         }
 
-        var (sent, reason) = await TrySendImageDirectAsync(chatType, targetId, image);
-        if (!sent)
-            Poke($"表情未发出（{reason}）：{image}");
+        try
+        {
+            var (sent, reason) = await TrySendImageDirectAsync(chatType, targetId, image);
+            if (!sent)
+                Poke($"表情未发出（{reason}）：{image}");
+        }
+        catch (Exception ex)
+        {
+            Poke($"表情发送失败: {ex.Message}，可改用本地表情包库已有文件");
+            LogOnline($"SendEmoji 异常: {ex.Message}");
+        }
     }
 
     // ===== 腾讯/搜狗实时表情 =====
