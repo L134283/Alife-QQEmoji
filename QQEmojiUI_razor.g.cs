@@ -578,7 +578,7 @@ public partial class QQEmojiUI : ModuleUIBase<QQEmoji, QQEmojiConfig>
             AddSwitch(b, ref i, "自动下载搜索结果到表情包目录", Configuration.EnableOnlineImageCache, v => Configuration.EnableOnlineImageCache = v);
             if (Configuration.EnableOnlineImageCache)
             {
-                AddHint(b, ref i, "✓ 搜到的图自动下载到表情包目录并永久保存，AI 可直接 <qimage> 发送，无需 SaveImage");
+                AddHint(b, ref i, "✓ 搜到的图自动下载到表情包目录并永久保存，AI 可直接 <SendEmoji> 发送，无需 SaveImage");
             }
             else
             {
@@ -605,7 +605,7 @@ public partial class QQEmojiUI : ModuleUIBase<QQEmoji, QQEmojiConfig>
             }
             else
             {
-                AddHint(b, ref i, "优先用入站 QChat 解析的会话目标；没有则回退 AI 参数。非 QQ 环境同样软降级");
+                AddHint(b, ref i, "优先用入站 QQ 消息解析的会话目标；没有则回退 AI 参数。非 QQ 环境同样软降级");
             }
 
             AddSwitch(b, ref i, "是否自动保存到库", Configuration.EnableTencentAutoSave, v => Configuration.EnableTencentAutoSave = v);

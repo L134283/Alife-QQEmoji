@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
@@ -12,8 +13,6 @@ using System.Threading.Tasks;
 using Alife.Framework;
 using Alife.Function.FunctionCaller;
 using Alife.Foundation;
-using OneBotMessageType = Alife.Function.QChat.OneBotMessageType;
-using QChatService = Alife.Function.QChat.QChatService;
 
 namespace Alife.Plugin.QQEmoji;
 
@@ -115,8 +114,7 @@ public class TencentEmojiResponse
 [Description("QQ表情包存发管理：存图+智能发图。")]
 public class QQEmoji(
     XmlFunctionCaller functionService,
-    Interactor<QQEmoji> interactor,
-    QChatService? qchatService = null // 软依赖：QChat 未安装/未加载时为 null，插件照常加载，腾讯直发降级为只返回 URL
+    Interactor<QQEmoji> interactor
 ) : ChatBehaviour, IConfigurable<QQEmojiConfig>
 {
     public QQEmojiConfig Configuration { get; set; } = null!;
@@ -147,6 +145,14 @@ public class QQEmoji(
     const string BQB_CDN_PREFIX = "https://cdn.jsdelivr.net/gh/zhaoolee/ChineseBQB@master/";
     const string TencentSearchApi = "https://h5api.sginput.qq.com/wxbq/search";
     const string PluginId = "Alife.Plugin.QQEmoji";
+    // 两个 QQ 插件的发图函数名：QChat 用 QImage，官方机器人用 QQSendMedia。
+    // 只按「这个函数有没有注册进 XmlHandlerTable」判断装了哪个，不引用它们的类型，也不写进插件依赖。
+    // QImage 由官方 Alife.Function.QChat 与 Suran.QChat 共用（同一套代码，类名都是 QChatService）。
+    const string QChatImageFunction = "QImage";
+    const string OfficialImageFunction = "QQSendMedia";
+    // Interactor<T>.GetMessageTag() 的产物，只由类型名决定：入站消息来自哪个 QQ 插件
+    const string QChatMessageTag = "[源(QChatService)]";
+    const string OfficialMessageTag = "[源(QQModule)]";
     const string BqbIndexFileName = "chinesebqb_index.json";
     const string CacheSubDir = ".online_cache";
     const int MaxImageBytes = 10 * 1024 * 1024;
@@ -182,6 +188,15 @@ public class QQEmoji(
     // 私聊：[私聊消息(2686267740,doro)]
     static readonly Regex PrivateMsgRegex = new(
         @"\[私聊消息\((?<id>\d+)",
+        RegexOptions.Compiled);
+    // ===== Suran.QQ（官方机器人）格式：目标是 openid，不是 QQ 号 =====
+    // 群聊：[QQ官方群聊消息(group_openid,群名)]
+    // 私聊：[QQ官方私聊消息(user_openid)]
+    static readonly Regex OfficialGroupMsgRegex = new(
+        @"\[QQ官方群聊消息\((?<id>[^,\)\]]+)",
+        RegexOptions.Compiled);
+    static readonly Regex OfficialPrivateMsgRegex = new(
+        @"\[QQ官方私聊消息\((?<id>[^,\)\]]+)",
         RegexOptions.Compiled);
 
     static readonly JsonSerializerOptions _jsonOpts = new() { PropertyNameCaseInsensitive = true };
@@ -240,8 +255,18 @@ public class QQEmoji(
         Prompt(BuildPromptText(cfg));
 
         LogGeneral($"启动完成，表情包目录：{cfg.EmojiPath}，当前共 {GetImageFiles(cfg.EmojiPath).Count} 个文件");
-        if (cfg.EnableTencentSearch && qchatService == null)
-            LogGeneral("未检测到 QChat 模块：SendTencentEmoji 将只搜图返回 URL，不自动直发（让角色启用 Alife.Function.QChat 后重载即可恢复）");
+    }
+
+    bool HasFunction(string name) =>
+        functionService.HandlerTable.GetHandlersOfFunction(name) is { Count: > 0 };
+
+    /// <summary>当前加载了哪些 QQ 插件，用于启动日志与失败说明。</summary>
+    string DescribeQqSenders()
+    {
+        var senders = new List<string>(2);
+        if (HasFunction(QChatImageFunction)) senders.Add("QChat（官方版 / Suran 版）");
+        if (HasFunction(OfficialImageFunction)) senders.Add("QQ 官方机器人（Alife.QQOfficial）");
+        return senders.Count == 0 ? "未检测到 QQ 插件（图片只返回地址）" : string.Join("、", senders);
     }
 
     /// <summary>
@@ -264,7 +289,8 @@ public class QQEmoji(
             当前可用表情包，你已知道所有文件名，直接发即可，无需再查询：
             {{emojiList}}
 
-            发图格式：<qimage type="Private/Group" targetid="QQ号/群号" image="{{cfg.EmojiPath}}/文件名.后缀" />
+            发图格式：<SendEmoji image="{{cfg.EmojiPath}}/文件名.后缀" />
+            type/targetid 不用填，会自动发到当前 QQ 会话。
 
             注意：系统决定「能否发」，你来决定「发哪个」
             """);
@@ -273,9 +299,9 @@ public class QQEmoji(
         {
             parts.Add(cfg.EnableOnlineImageCache
                 ? $@"【在线表情包·BQB】SearchBqbOnline 搜内置索引（关键词5字内）。
-从结果中选一张：若标注[已在库中]则直接用 <qimage> 发出；否则用 <DownloadToCache url=""URL"" name=""文件名"" /> 下载后再发。"
+从结果中选一张：若标注[已在库中]则直接用 <SendEmoji> 发出；否则用 <DownloadToCache url=""URL"" name=""文件名"" /> 下载后再发。"
                 : $@"【在线表情包·BQB】SearchBqbOnline 搜内置索引（关键词5字内）。
-从结果中选一张：若标注[已缓存]则直接用 <qimage> 发出；否则用 <DownloadToCache url=""URL"" name=""文件名"" /> 下载到缓存后再发。
+从结果中选一张：若标注[已缓存]则直接用 <SendEmoji> 发出；否则用 <DownloadToCache url=""URL"" name=""文件名"" /> 下载到缓存后再发。
 缓存目录 {GetTempCachePath(cfg)}，每 5 小时和启动时自动清理。");
         }
 
@@ -283,17 +309,17 @@ public class QQEmoji(
         {
             parts.Add(cfg.TencentSessionFromAi
                 ? """
-                【在线表情包·腾讯】需要在线表情时，只调用一次（请带上会话目标，与 qimage 字段一致）：
-                <SendTencentEmoji keyword="关键词" type="Private/Group" targetid="QQ号或群号" />
-                插件会自动搜索并直接发出图片，你无需再写 <qimage>，也不要第二轮补发。
-                若当前不在 QQ 会话、无法确定目标，仍可只传 keyword 搜图；函数会返回图片 URL，你可自行决定是否用 <qimage> 发出。
-                若函数反馈失败，请改用本地表情包库已有文件发 <qimage>。
+                【在线表情包·腾讯】需要在线表情时，只调用一次（请带上会话目标，与 SendEmoji 字段一致）：
+                <SendTencentEmoji keyword="关键词" type="Private/Group" targetid="QQ号、群号或官方 openid" />
+                插件会自动搜索并直接发出图片，你无需再写 <SendEmoji>，也不要第二轮补发。
+                若当前不在 QQ 会话、无法确定目标，仍可只传 keyword 搜图；函数会返回图片 URL，你可自行决定是否用 <SendEmoji> 发出。
+                若函数反馈失败，请改用本地表情包库已有文件发 <SendEmoji>。
                 """
                 : """
                 【在线表情包·腾讯】需要在线表情时，只调用一次：
                 <SendTencentEmoji keyword="关键词" />
-                插件会自动搜索并直接发出图片，你无需再写 <qimage>，也不要第二轮补发。
-                若函数反馈失败，请改用本地表情包库已有文件发 <qimage>。
+                插件会自动搜索并直接发出图片，你无需再写 <SendEmoji>，也不要第二轮补发。
+                若函数反馈失败，请改用本地表情包库已有文件发 <SendEmoji>。
                 """);
         }
 
@@ -330,21 +356,21 @@ public class QQEmoji(
         // OnStart 在所有同期模块 Awake 之后触发，此时 ChatBot 已完全就绪
         ChatBot.ChatSend -= OnChatSend;
         ChatBot.ChatSend += OnChatSend;
-        LogGeneral($"已挂接出站消息过滤，识别标记：{Interactor<QChatService>.GetMessageTag()}");
+        LogGeneral($"已挂接出站消息过滤，识别标记：{QChatMessageTag}、{OfficialMessageTag}");
+        if (Configuration is { EnableTencentSearch: true })
+            LogGeneral($"发图通道：{DescribeQqSenders()}");
         return Task.CompletedTask;
     }
 
     /// <summary>
-    /// 判断用户消息是否来自 QChat。
-    /// 5.x：Interactor&lt;T&gt; 统一生成 [源(QChatService)]；
-    /// 4.2.x：[消息来源(QChatService)]；更早：消息来源:[QChatService]。
+    /// 判断用户消息是否来自 QQ：Suran.QChat 打 [源(QChatService)]，Suran.QQ 打 [源(QQModule)]；
+    /// 4.2.x 是 [消息来源(QChatService)]，更早是 消息来源:[QChatService]。
     /// </summary>
-    static bool IsFromQChat(string msg)
+    static bool IsFromQq(string msg)
     {
-        if (msg.Contains(Interactor<QChatService>.GetMessageTag(), StringComparison.Ordinal))
-            return true;
-
-        return msg.Contains("[消息来源(QChatService)]", StringComparison.Ordinal)
+        return msg.Contains(QChatMessageTag, StringComparison.Ordinal)
+            || msg.Contains(OfficialMessageTag, StringComparison.Ordinal)
+            || msg.Contains("[消息来源(QChatService)]", StringComparison.Ordinal)
             || msg.Contains("消息来源:[QChatService]", StringComparison.Ordinal);
     }
 
@@ -356,7 +382,7 @@ public class QQEmoji(
 
     string OnChatSend(string msg)
     {
-        if (!IsFromQChat(msg)) return msg;
+        if (!IsFromQq(msg)) return msg;
 
         // 始终尝试解析当次会话目标，供腾讯源同轮直发使用
         TryParseChatTarget(msg);
@@ -391,12 +417,12 @@ public class QQEmoji(
         if (cfg.EnableTencentSearch)
         {
             if (cfg.TencentSessionFromAi)
-                tips.Add("本地没有合适的可用 <SendTencentEmoji keyword=\"关键词\" type=\"Private/Group\" targetid=\"QQ号或群号\" />，调用后图已直接发出，勿再写 qimage");
+                tips.Add("本地没有合适的可用 <SendTencentEmoji keyword=\"关键词\" type=\"Private/Group\" targetid=\"QQ号、群号或官方 openid\" />，调用后图已直接发出，勿再写 SendEmoji");
             else
-                tips.Add("本地没有合适的可用 <SendTencentEmoji keyword=\"关键词\" />，调用后图已直接发出，勿再写 qimage");
+                tips.Add("本地没有合适的可用 <SendTencentEmoji keyword=\"关键词\" />，调用后图已直接发出，勿再写 SendEmoji");
         }
         if (cfg.EnableOnlineSearch)
-            tips.Add("也可用 SearchBqbOnline 搜内置索引（关键词5字内），再 DownloadToCache 后 qimage 发送");
+            tips.Add("也可用 SearchBqbOnline 搜内置索引（关键词5字内），再 DownloadToCache 后 SendEmoji 发送");
 
         tips.Add("若下一轮没有此提示，则说明系统未允许发表情包，不要擅作主张发出表情");
         return msg + "\n\n[系统提示：" + string.Join("。", tips) + "]";
@@ -417,11 +443,14 @@ public class QQEmoji(
             id = m.Groups["id"].Value;
         }
 
-        // 2) QChat 入站群聊缓冲 / 来源标签（优先群，避免误把发言人当目标）
+        // 2) 入站群聊缓冲 / 来源标签（优先群，避免误把发言人当目标）
         if (type == null)
         {
+            // Suran.QQ：[QQ官方群聊消息(group_openid,群名)]
+            m = OfficialGroupMsgRegex.Match(msg);
             // 4.2.x：[群聊消息(群号,群名)]
-            m = GroupMsgRegex.Match(msg);
+            if (!m.Success)
+                m = GroupMsgRegex.Match(msg);
             if (!m.Success)
                 m = GroupBufferRegex.Match(msg);
             if (!m.Success)
@@ -433,11 +462,14 @@ public class QQEmoji(
             }
         }
 
-        // 3) QChat 入站私聊
+        // 3) 入站私聊
         if (type == null)
         {
+            // Suran.QQ：[QQ官方私聊消息(user_openid)]
+            m = OfficialPrivateMsgRegex.Match(msg);
             // 4.2.x：[私聊消息(QQ号,昵称)]
-            m = PrivateMsgRegex.Match(msg);
+            if (!m.Success)
+                m = PrivateMsgRegex.Match(msg);
             if (!m.Success)
                 m = PrivateSpeakerRegex.Match(msg);
             if (!m.Success)
@@ -472,7 +504,7 @@ public class QQEmoji(
 
     /// <summary>
     /// 规范化 AI 传入的 type/targetid；合法则返回 true。
-    /// type 接受 Private/Group（大小写不敏感），targetid 须为纯数字。
+    /// type 接受 Private/Group（大小写不敏感）；targetid 是 QQ 号、群号或官方机器人的 openid。
     /// </summary>
     static bool TryNormalizeAiTarget(string? type, string? targetId, out string chatType, out string id)
     {
@@ -483,7 +515,7 @@ public class QQEmoji(
 
         var t = type.Trim();
         var tid = targetId.Trim();
-        if (tid.Length == 0 || !tid.All(char.IsDigit))
+        if (tid.Length == 0 || !tid.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
             return false;
 
         if (t.Equals("Private", StringComparison.OrdinalIgnoreCase))
@@ -543,28 +575,55 @@ public class QQEmoji(
     }
 
     /// <summary>
-    /// 同轮直发图片：直接调用 QChat 模块的 QImage。
-    /// 比手动构造 XmlContext 走 HandlerTable 更稳：参数类型由编译器校验，不受框架内部结构变化影响。
-    /// 返回 false 表示未发出（QChat 不可用 / QQ 未连接 / 目标非法），调用方据此软降级为只返回 URL。
+    /// 直发图片：按已加载的 QQ 插件挑函数——QChat 的 QImage 认 QQ 号/群号，官方机器人的 QQSendMedia 认 openid。
+    /// 两边都没装就返回 false，调用方软降级成只返回地址。
     /// </summary>
-    async Task<(bool ok, string reason)> TrySendImageDirectAsync(string chatType, string targetId, string imageUrl)
+    async Task<(bool ok, string reason)> TrySendImageDirectAsync(string chatType, string targetId, string image)
     {
-        if (qchatService == null)
-            return (false, "QChat 模块不可用，未安装或未加载");
+        bool hasQChat = HasFunction(QChatImageFunction);
+        bool hasOfficial = HasFunction(OfficialImageFunction);
+        bool isNumericTarget = long.TryParse(targetId, out long numericTarget) && numericTarget > 0;
 
-        if (!qchatService.IsConnected)
-            return (false, "QQ 尚未连接");
+        if (hasQChat && isNumericTarget)
+        {
+            await functionService.HandlerTable.Handle(QChatImageFunction, OneShot(
+                ("type", chatType), ("targetId", targetId), ("image", image)), DestroyCancellationToken);
+            LogOnline($"已通过 QChat 直发图片 type={chatType} targetid={targetId}");
+            return (true, "");
+        }
 
-        if (!long.TryParse(targetId, out var targetIdLong) || targetIdLong <= 0)
+        if (hasOfficial)
+        {
+            // 官方机器人分本地文件与网址两条上传通道，给错字段会报「localPath 与 url 至少给一个」
+            bool isUrl = Uri.TryCreate(image, UriKind.Absolute, out var imageUri)
+                && (imageUri.Scheme == Uri.UriSchemeHttp || imageUri.Scheme == Uri.UriSchemeHttps);
+            await functionService.HandlerTable.Handle(OfficialImageFunction, OneShot(
+                ("targetId", targetId), ("mediaType", "image"),
+                ("localPath", isUrl ? "" : image), ("url", isUrl ? image : ""),
+                ("targetType", chatType)), DestroyCancellationToken);
+            LogOnline($"已通过 QQ 官方机器人直发图片 type={chatType} targetid={targetId}");
+            return (true, "");
+        }
+
+        if (hasQChat)
             return (false, $"会话目标非法 targetid={targetId}");
 
-        var messageType = chatType.Equals("Group", StringComparison.OrdinalIgnoreCase)
-            ? OneBotMessageType.Group
-            : OneBotMessageType.Private;
+        return (false, DescribeQqSenders());
+    }
 
-        await qchatService.QImage(messageType, targetIdLong, imageUrl);
-        LogOnline($"已通过 QChat 模块直发图片 type={chatType} targetid={targetId}");
-        return (true, "");
+    /// <summary>构造一次性调用上下文，参数名与目标 XmlFunction 的形参一致。</summary>
+    static XmlContext OneShot(params (string Name, string Value)[] parameters)
+    {
+        var builder = ImmutableDictionary.CreateBuilder<string, string>();
+        foreach (var (name, value) in parameters)
+            builder[name] = value;
+
+        return new XmlContext
+        {
+            CallMode = CallMode.OneShot,
+            Parameters = builder.ToImmutable(),
+            CallChain = ImmutableList<string>.Empty,
+        };
     }
 
     DecisionResult Decide(string inputText, QQEmojiConfig cfg)
@@ -777,7 +836,7 @@ public class QQEmoji(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("从在线搜索结果中下载指定图片到本地，返回本地路径。下载成功后直接用 <qimage> 发送。")]
+    [Description("从在线搜索结果中下载指定图片到本地，返回本地路径。下载成功后直接用 <SendEmoji> 发送。")]
     public async Task DownloadToCache(
         [Description("图片下载地址（来自 SearchBqbOnline 返回的 URL）")] string url,
         [Description("保存的文件名（来自 SearchBqbOnline 返回的名称）")] string name)
@@ -845,7 +904,7 @@ public class QQEmoji(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("搜索 ChineseBQB 在线表情包库。返回结果含名称和下载URL。从中选一张后用 DownloadToCache 下载到本地，再用 <qimage> 发出。若标注[已缓存]则无需再次下载。")]
+    [Description("搜索 ChineseBQB 在线表情包库。返回结果含名称和下载URL。从中选一张后用 DownloadToCache 下载到本地，再用 <SendEmoji> 发出。若标注[已缓存]则无需再次下载。")]
     public void SearchBqbOnline(
         [Description("搜索关键词（精简到5字以内，可用空格分隔多个关键词）")] string keyword)
     {
@@ -930,12 +989,12 @@ public class QQEmoji(
         if (cfg.EnableOnlineImageCache)
         {
             pokeMsg = $"搜到{results.Count}个：\n{string.Join("\n", lines)}\n" +
-                $"从上面选一张，若标注[已在库中]则直接用 <qimage> 发出；否则用 <DownloadToCache url=\"选中的URL\" name=\"选中的文件名\" /> 下载后发送。";
+                $"从上面选一张，若标注[已在库中]则直接用 <SendEmoji> 发出；否则用 <DownloadToCache url=\"选中的URL\" name=\"选中的文件名\" /> 下载后发送。";
         }
         else
         {
             pokeMsg = $"搜到{results.Count}个：\n{string.Join("\n", lines)}\n" +
-                $"从上面选一张，若标注[已缓存]则直接用 <qimage> 发出；否则用 <DownloadToCache url=\"选中的URL\" name=\"选中的文件名\" /> 下载后，再用 <qimage> 发送缓存返回的路径。";
+                $"从上面选一张，若标注[已缓存]则直接用 <SendEmoji> 发出；否则用 <DownloadToCache url=\"选中的URL\" name=\"选中的文件名\" /> 下载后，再用 <SendEmoji> 发送缓存返回的路径。";
         }
 
         Poke(pokeMsg);
@@ -1056,25 +1115,50 @@ public class QQEmoji(
         catch { }
     }
 
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("把一张表情包发到 QQ 会话。image 给本地文件路径或图片网址；type/targetid 留空就发当前会话。装的是 QChat 还是 QQ 官方机器人都会自动挑通道。")]
+    public async Task SendEmoji(
+        [Description("本地文件路径或图片网址")] string image,
+        [Description("会话类型：Private 或 Group，留空用当前会话")] string? type = null,
+        [Description("QQ号、群号或官方 openid，留空用当前会话")] string? targetid = null)
+    {
+        if (string.IsNullOrWhiteSpace(image))
+        {
+            Poke("没给图片路径或网址，发不出去");
+            return;
+        }
+
+        image = image.Trim();
+        if (!ResolveChatTarget(type, targetid, out var chatType, out var targetId))
+        {
+            Poke($"当前没有可用的 QQ 会话目标，表情未发出：{image}");
+            return;
+        }
+
+        var (sent, reason) = await TrySendImageDirectAsync(chatType, targetId, image);
+        if (!sent)
+            Poke($"表情未发出（{reason}）：{image}");
+    }
+
     // ===== 腾讯/搜狗实时表情 =====
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("按关键词搜索腾讯在线表情并直接发送到当前会话。推荐同时传 type/targetid（与 qimage 一致）。无会话目标或 QQ 未连接时仅返回图片 URL，不报错。失败时请改用本地表情包库。")]
+    [Description("按关键词搜索腾讯在线表情并直接发送到当前会话。推荐同时传 type/targetid（与 SendEmoji 一致）。无会话目标时仅返回图片 URL，不报错。失败时请改用本地表情包库。")]
     public async Task SendTencentEmoji(
         [Description("表情关键词，如：开心、奶龙、滑稽")] string keyword,
-        [Description("会话类型：Private 或 Group（推荐与 qimage 一致）")] string? type = null,
-        [Description("QQ号或群号（推荐与 qimage 一致）")] string? targetid = null)
+        [Description("会话类型：Private 或 Group（推荐与 SendEmoji 一致）")] string? type = null,
+        [Description("QQ号、群号或官方 openid（推荐与 SendEmoji 一致）")] string? targetid = null)
     {
         var cfg = Configuration;
         if (cfg == null || !cfg.EnableTencentSearch)
         {
-            Poke("腾讯在线表情未开启，请用本地库已有文件发 qimage");
+            Poke("腾讯在线表情未开启，请用本地库已有文件发 SendEmoji");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(keyword))
         {
-            Poke("请提供搜索关键词，或改用本地库已有文件发 qimage");
+            Poke("请提供搜索关键词，或改用本地库已有文件发 SendEmoji");
             return;
         }
 
@@ -1091,7 +1175,7 @@ public class QQEmoji(
             var items = await SearchTencentApiAsync(keyword, page: 1, num: Math.Max(5, cfg.SearchResultCount));
             if (items.Count == 0)
             {
-                Poke($"腾讯表情未搜到「{keyword}」，请改用本地库已有文件发 qimage");
+                Poke($"腾讯表情未搜到「{keyword}」，请改用本地库已有文件发 SendEmoji");
                 return;
             }
 
@@ -1101,7 +1185,7 @@ public class QQEmoji(
                 !Uri.TryCreate(pick.IndexUrl.Trim(), UriKind.Absolute, out var imageUri) ||
                 (imageUri.Scheme != Uri.UriSchemeHttp && imageUri.Scheme != Uri.UriSchemeHttps))
             {
-                Poke("腾讯表情返回无效链接，请改用本地库已有文件发 qimage");
+                Poke("腾讯表情返回无效链接，请改用本地库已有文件发 SendEmoji");
                 return;
             }
 
@@ -1111,7 +1195,7 @@ public class QQEmoji(
             // 非 QQ 环境 / 无目标：软降级，只返回 URL，不硬失败
             if (!hasTarget)
             {
-                Poke($"已搜到表情（当前无会话目标，未直发）：{imageUrl}。若在 QQ 会话中，请带 type/targetid 再调；或自行用 <qimage type=\"Private/Group\" targetid=\"号\" image=\"{imageUrl}\" /> 发出；也可改用本地库。");
+                Poke($"已搜到表情（当前无会话目标，未直发）：{imageUrl}。若在 QQ 会话中，请带 type/targetid 再调；或自行用 <SendEmoji type=\"Private/Group\" targetid=\"号\" image=\"{imageUrl}\" /> 发出；也可改用本地库。");
                 return;
             }
 
@@ -1134,7 +1218,7 @@ public class QQEmoji(
         }
         catch (Exception ex)
         {
-            Poke($"腾讯表情发送失败: {ex.Message}，请改用本地库已有文件发 qimage");
+            Poke($"腾讯表情发送失败: {ex.Message}，请改用本地库已有文件发 SendEmoji");
             LogOnline($"SendTencentEmoji 异常: {ex.Message}");
         }
     }
